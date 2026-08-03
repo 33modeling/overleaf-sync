@@ -4,8 +4,9 @@ import json
 import mimetypes
 import ssl
 import time
+import uuid
 from pathlib import PurePosixPath
-from urllib.parse import urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 import urllib3
@@ -389,6 +390,7 @@ class OverleafClient:
 
     def download_pdf(self, project_id):
         """Compile a project and return the first generated PDF."""
+        editor_id = str(uuid.uuid4())
         response = self._request(
             "POST",
             self._compile_url.format(project_id),
@@ -397,6 +399,7 @@ class OverleafClient:
                 "check": "silent",
                 "draft": False,
                 "incrementalCompilesEnabled": True,
+                "editorId": editor_id,
                 "rootDoc_id": "",
                 "stopOnFirstError": False,
             },
@@ -419,10 +422,35 @@ class OverleafClient:
         if pdf_file is None:
             raise RuntimeError("Overleaf compile produced no PDF")
 
+        download_url = pdf_file.get("downloadURL")
+        params = None
+        if download_url:
+            download_url = urljoin(self._base_url + "/", download_url)
+        elif pdf_file.get("build"):
+            output_path = self._normalize_project_path(pdf_file["path"])
+            download_url = (
+                f"{self._base_url}/download/project/"
+                f"{quote(str(project_id), safe='')}/build/"
+                f"{quote(str(pdf_file['build']), safe='')}/output/"
+                f"{quote(output_path, safe='/')}"
+            )
+            params = {
+                "compileGroup": compile_result.get("compileGroup", "standard"),
+                "popupDownload": "true",
+                "editorId": editor_id,
+            }
+            if compile_result.get("clsiServerId"):
+                params["clsiserverid"] = compile_result["clsiServerId"]
+        elif pdf_file.get("url"):
+            download_url = urljoin(self._base_url + "/", pdf_file["url"])
+        else:
+            raise RuntimeError("Overleaf PDF response contained no download location")
+
         download = self._request(
             "GET",
-            self._base_url + pdf_file["url"],
+            download_url,
             headers=self._csrf_headers(),
+            params=params,
         )
         download.raise_for_status()
         return pdf_file["path"], download.content

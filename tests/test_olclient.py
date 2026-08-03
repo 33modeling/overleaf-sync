@@ -207,6 +207,51 @@ class MutationTests(unittest.TestCase):
                 client._normalize_project_path(path)
 
 
+class CompileTests(unittest.TestCase):
+    def test_pdf_download_uses_current_overleaf_build_route(self):
+        client, session = make_client(
+            FakeResponse(
+                json_data={
+                    "status": "success",
+                    "compileGroup": "standard",
+                    "clsiServerId": "clsi-server",
+                    "outputFiles": [
+                        {
+                            "path": "output.pdf",
+                            "build": "build-id",
+                            "type": "pdf",
+                            "url": "/project/legacy/output.pdf",
+                        }
+                    ],
+                }
+            ),
+            FakeResponse(content=b"%PDF-1.4"),
+        )
+
+        file_name, content = client.download_pdf("project-id")
+
+        self.assertEqual((file_name, content), ("output.pdf", b"%PDF-1.4"))
+        compile_call, download_call = session.request.call_args_list
+        editor_id = compile_call.kwargs["json"]["editorId"]
+        expected_url = (
+            "https://www.overleaf.com/download/project/project-id/"
+            "build/build-id/output/output.pdf"
+        )
+        self.assertEqual(
+            download_call.args,
+            ("GET", expected_url),
+        )
+        self.assertEqual(
+            download_call.kwargs["params"],
+            {
+                "compileGroup": "standard",
+                "popupDownload": "true",
+                "editorId": editor_id,
+                "clsiserverid": "clsi-server",
+            },
+        )
+
+
 class SocketPacketTests(unittest.TestCase):
     def test_extracts_join_project_response(self):
         packet = "5:::" + json.dumps(
