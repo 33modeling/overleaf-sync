@@ -1,299 +1,453 @@
-"""Overleaf Two-Way Sync Tool"""
-##################################################
-# MIT License
-##################################################
-# File: olsync.py
-# Description: Overleaf Two-Way Sync
-# Author: Moritz Glöckl
-# License: MIT
-# Version: 1.2.0
-##################################################
+"""Command-line interface for Overleaf two-way synchronization."""
 
-import truststore
-truststore.inject_into_ssl()
+import fnmatch
+import glob
+import io
+import json
+import os
+import tempfile
+import traceback
+import zipfile
+from pathlib import Path, PurePosixPath
 
 import click
-import os
-from yaspin import yaspin
-import pickle
-import zipfile
-import io
 import dateutil.parser
-import glob
-import fnmatch
-import traceback
-from pathlib import Path
+from yaspin import yaspin
 
 try:
-    # Import for pip installation / wheel
-    from olsync.olclient import OverleafClient
-    import olsync.olbrowserlogin as olbrowserlogin
+    import truststore
+
+    truststore.inject_into_ssl()
 except ImportError:
-    # Import for development
+    pass
+
+try:
+    from olsync.olclient import OverleafClient
+except ImportError:
     from olclient import OverleafClient
-    import olbrowserlogin
 
 
 @click.group(invoke_without_command=True)
-@click.option('-l', '--local-only', 'local', is_flag=True, help="Sync local project files to Overleaf only.")
-@click.option('-r', '--remote-only', 'remote', is_flag=True,
-              help="Sync remote project files from Overleaf to local file system only.")
-@click.option('-n', '--name', 'project_name', default="",
-              help="Specify the Overleaf project name instead of the default name of the sync directory.")
-@click.option('--store-path', 'cookie_path', default=".olauth", type=click.Path(exists=False),
-              help="Relative path to load the persisted Overleaf cookie.")
-@click.option('-p', '--path', 'sync_path', default=".", type=click.Path(exists=True),
-              help="Path of the project to sync.")
-@click.option('-i', '--olignore', 'olignore_path', default=".olignore", type=click.Path(exists=False),
-              help="Path to the .olignore file relative to sync path (ignored if syncing from remote to local). See "
-                   "fnmatch / unix filename pattern matching for information on how to use it.")
-@click.option('-v', '--verbose', 'verbose', is_flag=True, help="Enable extended error logging.")
-@click.option('--server', 'server', default=None,
-              help="Overleaf server URL (for private instances). Defaults to the URL saved at login.")
-@click.option('--no-verify', 'no_verify', is_flag=True,
-              help="Disable SSL certificate verification (use for self-signed certs).")
-@click.option('-d', '--dry-run', 'dry_run', is_flag=True,
-              help="Show what would be synced without making any changes.")
-@click.version_option(package_name='overleaf-sync')
+@click.option(
+    "-l", "--local-only", is_flag=True, help="Sync local files to Overleaf only."
+)
+@click.option(
+    "-r", "--remote-only", is_flag=True, help="Sync Overleaf files to local only."
+)
+@click.option(
+    "-n",
+    "--name",
+    "project_name",
+    default="",
+    help="Use this exact Overleaf project name instead of the sync directory name.",
+)
+@click.option(
+    "--store-path",
+    "cookie_path",
+    default=".olauth",
+    type=click.Path(exists=False),
+    help="Path to the persisted Overleaf session.",
+)
+@click.option(
+    "-p",
+    "--path",
+    "sync_path",
+    default=".",
+    type=click.Path(exists=True, file_okay=False),
+    help="Local directory to synchronize.",
+)
+@click.option(
+    "-i",
+    "--olignore",
+    "olignore_path",
+    default=".olignore",
+    type=click.Path(exists=False),
+    help="Ignore file relative to the sync directory.",
+)
+@click.option("-v", "--verbose", is_flag=True, help="Show detailed errors.")
+@click.option(
+    "--server",
+    default=None,
+    help="Overleaf server URL. Defaults to the URL saved during login.",
+)
+@click.option(
+    "--no-verify",
+    is_flag=True,
+    help="Disable TLS certificate verification for a private server.",
+)
+@click.option(
+    "-d", "--dry-run", is_flag=True, help="Show the plan without changing files."
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    help="With one-way sync, overwrite differing files regardless of timestamps.",
+)
+@click.version_option(package_name="overleaf-sync")
 @click.pass_context
-def main(ctx, local, remote, project_name, cookie_path, sync_path, olignore_path, verbose, server, no_verify, dry_run):
-    if ctx.invoked_subcommand is None:
-        if not os.path.isfile(cookie_path):
-            raise click.ClickException(
-                "Persisted Overleaf cookie not found. Please login or check store path.")
+def main(
+    ctx,
+    local_only,
+    remote_only,
+    project_name,
+    cookie_path,
+    sync_path,
+    olignore_path,
+    verbose,
+    server,
+    no_verify,
+    dry_run,
+    force,
+):
+    if ctx.invoked_subcommand is not None:
+        return
+    if local_only and remote_only:
+        raise click.UsageError("--local-only and --remote-only cannot be used together")
+    if force and not (local_only or remote_only):
+        raise click.UsageError("--force requires --local-only or --remote-only")
 
-        with open(cookie_path, 'rb') as f:
-            store = pickle.load(f)
+    auth_path = Path(cookie_path).expanduser().resolve()
+    store = load_auth_store(auth_path)
+    client = make_client(store, server, no_verify)
 
-        overleaf_client = _make_client(store, server, no_verify)
+    sync_root = Path(sync_path).expanduser().resolve()
+    os.chdir(sync_root)
+    project_name = project_name or sync_root.name
 
-        # Change the current directory to the specified sync path
-        os.chdir(sync_path)
+    project = execute_action(
+        lambda: client.get_project(project_name),
+        "Querying project",
+        "Project queried.",
+        f"Project '{project_name}' could not be queried.",
+        verbose,
+    )
+    project_id = get_project_id(project)
 
-        project_name = project_name or Path.cwd().name
-        project = execute_action(
-            lambda: overleaf_client.get_project(project_name),
-            "Querying project",
-            "Project queried.",
-            "Project could not be queried.",
-            verbose)
+    archive = execute_action(
+        lambda: zipfile.ZipFile(io.BytesIO(client.download_project(project_id))),
+        "Downloading project",
+        "Project downloaded.",
+        "Project could not be downloaded.",
+        verbose,
+    )
 
-        zip_file = execute_action(
-            lambda: zipfile.ZipFile(io.BytesIO(
-                overleaf_client.download_project(project["id"]))),
-            "Downloading project",
-            "Project downloaded.",
-            "Project could not be downloaded.",
-            verbose)
-
+    project_infos = None
+    if not dry_run and not remote_only:
         project_infos = execute_action(
-            lambda: overleaf_client.get_project_infos(project["id"]),
+            lambda: client.get_project_infos(project_id),
             "Querying project details",
             "Project details queried.",
             "Project details could not be queried.",
-            verbose)
+            verbose,
+        )
 
-        if verbose:
-            if os.path.isfile(olignore_path):
-                click.echo(f"\n.olignore: using {olignore_path} to filter items")
-            else:
-                click.echo("\nNotice: .olignore file does not exist, will sync all items.")
+    remote_files = safe_zip_file_names(archive)
+    local_files = set(olignore_keep_list(olignore_path))
+    remote_mtime = dateutil.parser.isoparse(project["lastUpdated"]).timestamp()
 
-        remote_mtime = dateutil.parser.isoparse(project["lastUpdated"]).timestamp()
+    def upload(name):
+        if project_infos is None:
+            raise RuntimeError("Project details are unavailable")
+        return client.upload_file(project_id, project_infos, name)
 
+    def delete_remote(name):
+        if project_infos is None:
+            raise RuntimeError("Project details are unavailable")
+        return client.delete_file(project_id, project_infos, name)
+
+    try:
         sync_func(
-            remote_files=set(zip_file.namelist()),
-            local_files=set(olignore_keep_list(olignore_path)),
-            content_equal=lambda name: os.path.isfile(name) and Path(name).read_bytes() == zip_file.read(name),
+            remote_files=remote_files,
+            local_files=local_files,
+            content_equal=lambda name: (
+                Path(name).is_file() and Path(name).read_bytes() == archive.read(name)
+            ),
             local_is_newer=lambda name: os.path.getmtime(name) > remote_mtime,
-            download=lambda name: write_file(name, zip_file.read(name), mtime=remote_mtime),
-            upload=lambda name: overleaf_client.upload_file(project["id"], project_infos, name),
-            delete_local=lambda name: delete_file(name),
-            delete_remote=lambda name: overleaf_client.delete_file(project["id"], project_infos, name),
-            local_only=local,
-            remote_only=remote,
+            download=lambda name: write_file(
+                name, archive.read(name), mtime=remote_mtime
+            ),
+            upload=upload,
+            delete_local=delete_file,
+            delete_remote=delete_remote,
+            local_only=local_only,
+            remote_only=remote_only,
             verbose=verbose,
-            dry_run=dry_run)
+            dry_run=dry_run,
+            force=force,
+        )
+    finally:
+        archive.close()
 
 
 @main.command()
-@click.option('--path', 'cookie_path', default=".olauth", type=click.Path(exists=False),
-              help="Path to store the persisted Overleaf cookie.")
-@click.option('--server', 'server', default="https://www.overleaf.com",
-              help="Overleaf server URL (for private instances).")
-@click.option('--no-verify', 'no_verify', is_flag=True,
-              help="Disable SSL certificate verification (use for self-signed certs).")
-@click.option('-v', '--verbose', 'verbose', is_flag=True, help="Enable extended error logging.")
+@click.option(
+    "--path",
+    "cookie_path",
+    default=".olauth",
+    type=click.Path(exists=False),
+    help="Path where the Overleaf session will be stored.",
+)
+@click.option(
+    "--server",
+    default="https://www.overleaf.com",
+    help="Overleaf server URL.",
+)
+@click.option(
+    "--no-verify",
+    is_flag=True,
+    help="Disable TLS certificate verification for a private server.",
+)
+@click.option("-v", "--verbose", is_flag=True, help="Show detailed errors.")
 def login(cookie_path, server, no_verify, verbose):
-    if os.path.isfile(cookie_path) and not click.confirm(
-            'Persisted Overleaf cookie already exist. Do you want to override it?'):
+    auth_path = Path(cookie_path).expanduser().resolve()
+    if auth_path.is_file() and not click.confirm(
+        "A persisted Overleaf session already exists. Replace it?"
+    ):
         return
+
     click.clear()
-    execute_action(lambda: login_handler(cookie_path, server, no_verify), "Login",
-                   f"Cookie persisted as `{click.format_filename(cookie_path)}`.",
-                   "Login failed. Please try again.", verbose)
+    execute_action(
+        lambda: login_handler(auth_path, server, no_verify),
+        "Login",
+        f"Session stored in `{click.format_filename(auth_path)}`.",
+        "Login failed. Please try again.",
+        verbose,
+    )
 
 
-@main.command(name='list')
-@click.option('--store-path', 'cookie_path', default=".olauth", type=click.Path(exists=False),
-              help="Relative path to load the persisted Overleaf cookie.")
-@click.option('--server', 'server', default=None,
-              help="Overleaf server URL (for private instances). Defaults to the URL saved at login.")
-@click.option('--no-verify', 'no_verify', is_flag=True,
-              help="Disable SSL certificate verification (use for self-signed certs).")
-@click.option('-v', '--verbose', 'verbose', is_flag=True, help="Enable extended error logging.")
+@main.command(name="list")
+@click.option(
+    "--store-path",
+    "cookie_path",
+    default=".olauth",
+    type=click.Path(exists=False),
+    help="Path to the persisted Overleaf session.",
+)
+@click.option(
+    "--server",
+    default=None,
+    help="Overleaf server URL. Defaults to the URL saved during login.",
+)
+@click.option("--no-verify", is_flag=True, help="Disable TLS certificate verification.")
+@click.option("-v", "--verbose", is_flag=True, help="Show detailed errors.")
 def list_projects(cookie_path, server, no_verify, verbose):
+    store = load_auth_store(Path(cookie_path).expanduser().resolve())
+    client = make_client(store, server, no_verify)
+
     def query_projects():
-        for index, p in enumerate(sorted(overleaf_client.all_projects(), key=lambda x: x['lastUpdated'], reverse=True)):
-            if not index:
-                click.echo("\n")
-            click.echo(f"{dateutil.parser.isoparse(p['lastUpdated']).strftime('%m/%d/%Y, %H:%M:%S')} - {p['name']}")
+        projects = sorted(
+            client.all_projects(),
+            key=lambda project: project["lastUpdated"],
+            reverse=True,
+        )
+        for project in projects:
+            updated = dateutil.parser.isoparse(project["lastUpdated"])
+            click.echo(f"{updated.strftime('%m/%d/%Y, %H:%M:%S')} - {project['name']}")
         return True
 
-    if not os.path.isfile(cookie_path):
-        raise click.ClickException(
-            "Persisted Overleaf cookie not found. Please login or check store path.")
-
-    with open(cookie_path, 'rb') as f:
-        store = pickle.load(f)
-
-    overleaf_client = _make_client(store, server, no_verify)
-
     click.clear()
-    execute_action(query_projects, "Querying all projects",
-                   "Projects listed.",
-                   "Querying all projects failed. Please try again.", verbose)
+    execute_action(
+        query_projects,
+        "Querying all projects",
+        "Projects listed.",
+        "Querying all projects failed.",
+        verbose,
+    )
 
 
-@main.command(name='download')
-@click.option('-n', '--name', 'project_name', default="",
-              help="Specify the Overleaf project name instead of the default name of the sync directory.")
-@click.option('--download-path', 'download_path', default=".", type=click.Path(exists=True))
-@click.option('--store-path', 'cookie_path', default=".olauth", type=click.Path(exists=False),
-              help="Relative path to load the persisted Overleaf cookie.")
-@click.option('--server', 'server', default=None,
-              help="Overleaf server URL (for private instances). Defaults to the URL saved at login.")
-@click.option('--no-verify', 'no_verify', is_flag=True,
-              help="Disable SSL certificate verification (use for self-signed certs).")
-@click.option('-v', '--verbose', 'verbose', is_flag=True, help="Enable extended error logging.")
+@main.command(name="download")
+@click.option(
+    "-n",
+    "--name",
+    "project_name",
+    default="",
+    help="Use this exact Overleaf project name instead of the current directory name.",
+)
+@click.option(
+    "--download-path",
+    default=".",
+    type=click.Path(exists=True, file_okay=False),
+)
+@click.option(
+    "--store-path",
+    "cookie_path",
+    default=".olauth",
+    type=click.Path(exists=False),
+    help="Path to the persisted Overleaf session.",
+)
+@click.option(
+    "--server",
+    default=None,
+    help="Overleaf server URL. Defaults to the URL saved during login.",
+)
+@click.option("--no-verify", is_flag=True, help="Disable TLS certificate verification.")
+@click.option("-v", "--verbose", is_flag=True, help="Show detailed errors.")
 def download_pdf(project_name, download_path, cookie_path, server, no_verify, verbose):
+    store = load_auth_store(Path(cookie_path).expanduser().resolve())
+    client = make_client(store, server, no_verify)
+    project_name = project_name or Path.cwd().name
+
     def download_project_pdf():
-        nonlocal project_name
-        project_name = project_name or Path.cwd().name
-        project = execute_action(
-            lambda: overleaf_client.get_project(project_name),
-            "Querying project",
-            "Project queried.",
-            "Project could not be queried.",
-            verbose)
-
-        file_name, content = overleaf_client.download_pdf(project["id"])
-
-        if file_name and content:
-            # Change the current directory to the specified sync path
-            os.chdir(download_path)
-            Path(file_name).write_bytes(content)
-
+        project = client.get_project(project_name)
+        if project is None:
+            return False
+        file_name, content = client.download_pdf(get_project_id(project))
+        output = Path(download_path).expanduser().resolve() / Path(file_name).name
+        output.write_bytes(content)
         return True
 
-    if not os.path.isfile(cookie_path):
-        raise click.ClickException(
-            "Persisted Overleaf cookie not found. Please login or check store path.")
-
-    with open(cookie_path, 'rb') as f:
-        store = pickle.load(f)
-
-    overleaf_client = _make_client(store, server, no_verify)
-
     click.clear()
+    execute_action(
+        download_project_pdf,
+        "Downloading project's PDF",
+        "PDF downloaded.",
+        "Downloading project's PDF failed.",
+        verbose,
+    )
 
-    execute_action(download_project_pdf, "Downloading project's PDF",
-                   "PDF downloaded.",
-                   "Downloading project's PDF failed. Please try again.", verbose)
+
+def get_project_id(project):
+    project_id = project.get("id") or project.get("_id")
+    if not project_id:
+        raise RuntimeError("Overleaf project data has no ID")
+    return project_id
 
 
-def _make_client(store, server, no_verify):
+def make_client(store, server=None, no_verify=False):
     base_url = server or store.get("server", "https://www.overleaf.com")
     verify = not (no_verify or store.get("no_verify", False))
-    return OverleafClient(store["cookie"], store["csrf"], base_url=base_url, verify=verify)
+    return OverleafClient(
+        store["cookie"],
+        store["csrf"],
+        base_url=base_url,
+        verify=verify,
+    )
+
+
+def load_auth_store(path):
+    if not path.is_file():
+        raise click.ClickException(
+            f"Persisted Overleaf session not found at {click.format_filename(path)}. "
+            "Run `ols login --path PATH` first."
+        )
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise click.ClickException(
+            "The session file is invalid or uses the legacy pickle format. "
+            "Delete it and run `ols login` again."
+        ) from error
+
+    if not isinstance(store, dict) or not isinstance(store.get("cookie"), dict):
+        raise click.ClickException("The session file does not contain valid cookies")
+    if not isinstance(store.get("csrf"), str) or not store["csrf"]:
+        raise click.ClickException("The session file does not contain a CSRF token")
+    return store
+
+
+def save_auth_store(path, store):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file_handle:
+            json.dump(store, file_handle, ensure_ascii=True)
+            file_handle.write("\n")
+            file_handle.flush()
+            os.fsync(file_handle.fileno())
+        os.replace(temporary_path, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        Path(temporary_path).unlink(missing_ok=True)
+        raise
 
 
 def login_handler(path, base_url="https://www.overleaf.com", no_verify=False):
+    try:
+        from olsync import olbrowserlogin
+    except ImportError:
+        import olbrowserlogin
+
     store = olbrowserlogin.login(base_url=base_url)
     if store is None:
         return False
-    store["server"] = base_url
+    store["server"] = base_url.rstrip("/")
     store["no_verify"] = no_verify
-    with open(path, 'wb+') as f:
-        pickle.dump(store, f)
+    save_auth_store(path, store)
     return True
 
 
-def delete_file(path):
-    _dir = os.path.dirname(path)
-    if _dir == path:
-        return
+def safe_relative_path(value):
+    value = str(value).replace("\\", "/")
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or not path.parts
+        or any(part in ("", ".", "..") for part in path.parts)
+    ):
+        raise click.ClickException(f"Unsafe project path: {value!r}")
+    return path.as_posix()
 
-    if _dir != '' and not os.path.exists(_dir):
-        return
-    else:
-        os.remove(path)
+
+def safe_zip_file_names(archive):
+    names = set()
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        names.add(safe_relative_path(info.filename))
+    return names
+
+
+def delete_file(path):
+    Path(safe_relative_path(path)).unlink(missing_ok=True)
 
 
 def write_file(path, content, mtime=None):
-    _dir = os.path.dirname(path)
-    if _dir == path:
-        return
-
-    # path is a file
-    new_dirs = []
-    if _dir != '':
-        d = _dir
-        while d and not os.path.exists(d):
-            new_dirs.append(d)
-            parent = os.path.dirname(d)
-            if parent == d:
-                break
-            d = parent
-        if new_dirs:
-            os.makedirs(_dir)
-
-    with open(path, 'wb+') as f:
-        f.write(content)
-
+    destination = Path(safe_relative_path(path))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(content)
     if mtime is not None:
-        os.utime(path, (mtime, mtime))
-        # Stamp directories after the file write — creating a file inside a
-        # directory updates its mtime, so this must come last.
-        # Always stamp _dir (the file write touches it even if it pre-existed).
-        # Also stamp the pre-existing parent of any newly created dirs, since
-        # makedirs touching it updates its mtime too.
-        dirs_to_stamp = set(new_dirs)
-        if _dir:
-            dirs_to_stamp.add(_dir)
-        if new_dirs:
-            parent_of_new = os.path.dirname(new_dirs[-1])
-            if parent_of_new:
-                dirs_to_stamp.add(parent_of_new)
-        for d in dirs_to_stamp:
-            os.utime(d, (mtime, mtime))
+        os.utime(destination, (mtime, mtime))
 
 
-def sync_func(remote_files, local_files, content_equal, local_is_newer,
-              download, upload, delete_local, delete_remote,
-              local_only=False, remote_only=False, verbose=False, dry_run=False):
+def sync_func(
+    remote_files,
+    local_files,
+    content_equal,
+    local_is_newer,
+    download,
+    upload,
+    delete_local,
+    delete_remote,
+    local_only=False,
+    remote_only=False,
+    verbose=False,
+    dry_run=False,
+    force=False,
+):
+    if local_only and remote_only:
+        raise ValueError("local_only and remote_only are mutually exclusive")
+    if force and not (local_only or remote_only):
+        raise ValueError("force requires one-way sync")
+
     if local_only:
-        header = "local → remote"
+        header = "local -> remote"
     elif remote_only:
-        header = "remote → local"
+        header = "remote -> local"
     else:
-        header = "local ↔ remote"
-
+        header = "local <-> remote"
     click.echo(f"\n{'[dry run] ' if dry_run else ''}{header}")
 
-    download_list = []   # remote → local (new or update)
-    upload_list = []     # local → remote (new or update)
-    prompt_list = []     # (name, side): one-way mode, file only exists on one side
+    download_list = []
+    upload_list = []
+    prompt_list = []
+    skipped_list = []
     in_sync = []
 
     for name in sorted(remote_files | local_files):
@@ -310,125 +464,145 @@ def sync_func(remote_files, local_files, content_equal, local_is_newer,
                 prompt_list.append((name, "local"))
             else:
                 upload_list.append(name)
-        else:  # exists on both sides
-            if content_equal(name):
-                in_sync.append(name)
-            elif local_is_newer(name):
-                if not remote_only:
-                    upload_list.append(name)
+        elif content_equal(name):
+            in_sync.append(name)
+        elif force and local_only:
+            upload_list.append(name)
+        elif force and remote_only:
+            download_list.append(name)
+        elif local_is_newer(name):
+            if remote_only:
+                skipped_list.append((name, "local file is newer"))
             else:
-                if not local_only:
-                    download_list.append(name)
+                upload_list.append(name)
+        elif local_only:
+            skipped_list.append((name, "remote project is newer"))
+        else:
+            download_list.append(name)
 
-    # Resolve prompted files interactively (skipped in dry-run)
     delete_local_list = []
     delete_remote_list = []
     if not dry_run:
         for name, side in prompt_list:
             if side == "remote":
-                if click.prompt(
-                        f'\n-> <{name}> exists on remote but not locally.'
-                        f'\n[d]elete from remote or [i]gnore?',
-                        default="i", type=click.Choice(['d', 'i'])) == "d":
+                answer = click.prompt(
+                    f"\n<{name}> exists on remote but not locally.\n"
+                    "[d]elete from remote or [i]gnore?",
+                    default="i",
+                    type=click.Choice(["d", "i"]),
+                )
+                if answer == "d":
                     delete_remote_list.append(name)
             else:
-                if click.prompt(
-                        f'\n-> <{name}> exists locally but not on remote.'
-                        f'\n[d]elete locally or [i]gnore?',
-                        default="i", type=click.Choice(['d', 'i'])) == "d":
+                answer = click.prompt(
+                    f"\n<{name}> exists locally but not on remote.\n"
+                    "[d]elete locally or [i]gnore?",
+                    default="i",
+                    type=click.Choice(["d", "i"]),
+                )
+                if answer == "d":
                     delete_local_list.append(name)
 
-    # Print compact plan
     for name in download_list:
-        click.echo(f"  ↓  {name}")
+        click.echo(f"  DOWN  {name}")
     for name in upload_list:
-        click.echo(f"  ↑  {name}")
-    for name, side in prompt_list:
-        if dry_run:
-            click.echo(f"  ?  {name}  (only on {side} — will prompt)")
+        click.echo(f"  UP    {name}")
+    if dry_run:
+        for name, side in prompt_list:
+            click.echo(f"  ASK   {name}  (only on {side})")
+    for name, reason in skipped_list:
+        click.echo(f"  SKIP  {name}  ({reason})")
     for name in delete_remote_list:
-        click.echo(f"  -  {name}  (deleted from remote)")
+        click.echo(f"  DEL   {name}  (remote)")
     for name in delete_local_list:
-        click.echo(f"  -  {name}  (deleted locally)")
+        click.echo(f"  DEL   {name}  (local)")
     if in_sync:
-        click.echo(f"  {len(in_sync)} unchanged")
+        click.echo(f"  SAME  {len(in_sync)} file(s)")
 
-    # Execute
+    def run(operation, name, failure_message):
+        try:
+            result = operation(name)
+            if result is False:
+                raise RuntimeError("operation returned False")
+        except Exception as error:
+            if verbose:
+                click.echo(traceback.format_exc(), err=True)
+            raise click.ClickException(f"{failure_message}: {error}") from error
+
     if not dry_run:
         for name in download_list:
-            try:
-                download(name)
-            except Exception:
-                if verbose:
-                    click.echo(traceback.format_exc(), err=True)
-                raise click.ClickException(f"Failed to download '{name}'")
-
+            run(download, name, f"Failed to download '{name}'")
         for name in upload_list:
-            try:
-                upload(name)
-            except Exception:
-                if verbose:
-                    click.echo(traceback.format_exc(), err=True)
-                raise click.ClickException(f"Failed to upload '{name}'")
-
+            run(upload, name, f"Failed to upload '{name}'")
         for name in delete_remote_list:
-            try:
-                delete_remote(name)
-            except Exception:
-                if verbose:
-                    click.echo(traceback.format_exc(), err=True)
-                raise click.ClickException(f"Failed to delete '{name}' from remote")
-
+            run(delete_remote, name, f"Failed to delete '{name}' from remote")
         for name in delete_local_list:
-            try:
-                delete_local(name)
-            except Exception:
-                if verbose:
-                    click.echo(traceback.format_exc(), err=True)
-                raise click.ClickException(f"Failed to delete '{name}' locally")
+            run(delete_local, name, f"Failed to delete '{name}' locally")
+    else:
+        click.echo("\nDry run complete; no changes were made.")
 
-    if dry_run:
-        click.echo("\n  Dry run complete — no changes were made")
+    return {
+        "download": download_list,
+        "upload": upload_list,
+        "prompt": prompt_list,
+        "skipped": skipped_list,
+        "delete_local": delete_local_list,
+        "delete_remote": delete_remote_list,
+        "unchanged": in_sync,
+    }
 
 
-def execute_action(action, progress_message, success_message, fail_message, verbose_error_logging=False):
+def execute_action(
+    action,
+    progress_message,
+    success_message,
+    fail_message,
+    verbose_error_logging=False,
+):
+    error = None
     with yaspin(text=progress_message, color="green") as spinner:
         try:
             success = action()
-        except Exception:
+        except Exception as caught:  # noqa: BLE001 - CLI boundary reports any action failure.
+            error = caught
             if verbose_error_logging:
                 click.echo(traceback.format_exc(), err=True)
             success = False
 
         if success:
             spinner.text = success_message
-            spinner.ok("✓")
+            spinner.ok("OK ")
         else:
             spinner.text = fail_message
-            spinner.fail("✗")
+            spinner.fail("FAIL ")
 
     if not success:
-        raise click.ClickException(fail_message)
+        detail = f" {error}" if error else ""
+        raise click.ClickException(f"{fail_message}{detail}")
     return success
 
 
-
 def olignore_keep_list(olignore_path):
-    """
-    The list of files to keep synced, with support for sub-folders.
-    Should only be called when syncing from local to remote.
-    """
-    files = glob.glob('**', recursive=True)
+    """Return regular, non-hidden, non-symlink files not matched by .olignore."""
+    patterns = []
+    if os.path.isfile(olignore_path):
+        with open(olignore_path, encoding="utf-8") as file_handle:
+            patterns = [
+                line.strip()
+                for line in file_handle
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
 
-    if not os.path.isfile(olignore_path):
-        keep_list = files
-    else:
-        with open(olignore_path, 'r') as f:
-            ignore_pattern = f.read().splitlines()
-        keep_list = [f for f in files if not any(
-            fnmatch.fnmatch(f, ignore) for ignore in ignore_pattern)]
-
-    return [Path(item).as_posix() for item in keep_list if not os.path.isdir(item)]
+    keep_list = []
+    for item in glob.glob("**", recursive=True):
+        path = Path(item)
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = safe_relative_path(path.as_posix())
+        if any(fnmatch.fnmatch(relative, pattern) for pattern in patterns):
+            continue
+        keep_list.append(relative)
+    return keep_list
 
 
 if __name__ == "__main__":

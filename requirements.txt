@@ -4,6 +4,5 @@ yaspin==2.*
 python-dateutil~=2.9
 click==8.*
 websocket-client==1.*
-PySide6==6.*
 truststore>=0.9
 urllib3>=2

@@ -5,6 +5,10 @@
 
 This tool provides an easy way to synchronize Overleaf projects from and to your local computer. No paid account necessary. Works with both [overleaf.com](https://www.overleaf.com) and self-hosted Overleaf / ShareLaTeX Server Pro instances.
 
+> This fork tracks changes in the current Overleaf web application. It is unofficial and may need updates when Overleaf changes private web endpoints.
+
+**[Detailed Korean guide / 자세한 한국어 사용법](USAGE_KO.md)**
+
 ----
 
 ## Features
@@ -15,10 +19,10 @@ This tool provides an easy way to synchronize Overleaf projects from and to your
 - Does not steal or store your login credentials — login is handled by a real browser window on the official Overleaf site; only the resulting session cookie is stored locally
 
 ## Install
-The package is available via [PyPI](https://pypi.org/project/overleaf-sync/):
+Install this maintained fork directly from GitHub. The `overleaf-sync` release on PyPI is the older upstream version.
 
 ```
-pip install overleaf-sync
+python3 -m pip install "git+https://github.com/33modeling/overleaf-sync.git"
 ```
 
 ## Usage
@@ -45,7 +49,8 @@ Keep `.olauth` safe — it grants access to your account.
 ```
 ols [-l/--local-only] [-r/--remote-only] [-n/--name NAME]
     [--store-path PATH] [-p/--path PATH] [-i/--olignore PATH]
-    [-v/--verbose] [-d/--dry-run] [--server URL] [--no-verify]
+    [-v/--verbose] [-d/--dry-run] [--force]
+    [--server URL] [--no-verify]
 ```
 
 Running `ols` without subcommands syncs the current directory against the Overleaf project whose name matches the current folder name (override with `-n`).
@@ -66,18 +71,20 @@ In one-way mode, files that exist only on the "other" side trigger a prompt aski
 
 **`-d/--dry-run`:** Show what would be synced without making any changes.
 
+**`--force`:** With `--local-only` or `--remote-only`, overwrite differing files even when timestamps prefer the other side. Always run `--dry-run` first.
+
 Sample output:
 ```
-✓ Project queried.
-✓ Project downloaded.
-✓ Project details queried.
+OK Project queried.
+OK Project downloaded.
+OK Project details queried.
 
-local ↔ remote
-  ↓  sections/introduction.tex
-  ↑  sections/conclusion.tex
-  ↑  figures/diagram.pdf
-  -  scratch.tex  (deleted from remote)
-  36 unchanged
+local <-> remote
+  DOWN  sections/introduction.tex
+  UP    sections/conclusion.tex
+  UP    figures/diagram.pdf
+  DEL   scratch.tex  (remote)
+  SAME  36 file(s)
 ```
 
 ### Listing projects

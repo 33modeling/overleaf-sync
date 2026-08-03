@@ -1,6 +1,6 @@
 [build-system]
-requires = ["flit"]
-build-backend = "flit.buildapi"
+requires = ["flit_core >=3.11,<4"]
+build-backend = "flit_core.buildapi"
 
 [tool.flit.metadata]
 module = "olsync"
@@ -8,9 +8,9 @@ dist-name = "overleaf-sync"
 description-file = "README.md"
 author = "Moritz Glöckl"
 author-email = "moritzgloeckl@users.noreply.github.com"
-home-page = "https://github.com/moritzgloeckl/overleaf-sync"
+home-page = "https://github.com/33modeling/overleaf-sync"
 classifiers = ["License :: OSI Approved :: MIT License", "Intended Audience :: Science/Research", "Programming Language :: Python :: 3"]
-requires-python = ">=3"
+requires-python = ">=3.10"
 requires = [
     "requests == 2.*",
     "urllib3 >= 2",
@@ -19,7 +19,6 @@ requires = [
     "python-dateutil ~= 2.9",
     "click == 8.*",
     "websocket-client == 1.*",
-    "PySide6 == 6.*",
     "truststore >= 0.9",
 ]
 keywords = "overleaf sync latex tex"

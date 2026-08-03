@@ -1,355 +1,428 @@
-"""Overleaf Client"""
-##################################################
-# MIT License
-##################################################
-# File: olclient.py
-# Description: Overleaf API Wrapper
-# Author: Moritz Glöckl
-# License: MIT
-# Version: 1.2.0
-##################################################
+"""Unofficial client for the Overleaf web application."""
 
-import ssl
-import time
-import websocket
-from urllib.parse import urlparse
-import requests as reqs
-import urllib3
-from bs4 import BeautifulSoup
 import json
 import mimetypes
+import ssl
+import time
+from pathlib import PurePosixPath
+from urllib.parse import urlparse
 
-PATH_SEP = "/"  # Use hardcoded path separator for both windows and posix system
+import requests
+import urllib3
+import websocket
+from bs4 import BeautifulSoup
+
+DEFAULT_TIMEOUT = 30
+PATH_SEP = "/"
+
 
 class OverleafClient:
-    """
-    Overleaf API Wrapper
-    Supports login, querying all projects, querying a specific project, downloading a project and
-    uploading a file to a project.
-    """
+    """Small wrapper around the web endpoints used by Overleaf's frontend."""
 
     @staticmethod
-    def filter_projects(json_content, more_attrs=None):
+    def filter_projects(projects, more_attrs=None):
         more_attrs = more_attrs or {}
-        for p in json_content:
-            if not p.get("archived") and not p.get("trashed"):
-                if all(p.get(k) == v for k, v in more_attrs.items()):
-                    yield p
+        for project in projects:
+            if project.get("archived") or project.get("trashed"):
+                continue
+            if all(project.get(key) == value for key, value in more_attrs.items()):
+                yield project
 
     @staticmethod
     def _extract_projects_from_page(page_content):
-        soup = BeautifulSoup(page_content, 'html.parser')
-        meta = soup.find('meta', {'name': 'ol-projects'})
-        if meta:
-            return json.loads(meta.get('content'))
-        meta = soup.find('meta', {'name': 'ol-prefetchedProjectsBlob'})
-        if meta:
-            return json.loads(meta.get('content'))['projects']
-        raise AttributeError("Could not find projects metadata in page")
+        """Read project data from both current and legacy dashboard markup."""
+        soup = BeautifulSoup(page_content, "html.parser")
+        for meta_name in ("ol-prefetchedProjectsBlob", "ol-projects"):
+            meta = soup.find("meta", {"name": meta_name})
+            if meta is None or not meta.get("content"):
+                continue
 
-    def __init__(self, cookie=None, csrf=None, base_url="https://www.overleaf.com", verify=True):
-        self._cookie = cookie
+            payload = json.loads(meta["content"])
+            projects = payload.get("projects") if isinstance(payload, dict) else payload
+            if not isinstance(projects, list):
+                raise TypeError(f"Invalid project data in {meta_name}")
+            return projects
+
+        login_form = soup.find("form", action=lambda value: value and "/login" in value)
+        if login_form is not None:
+            raise RuntimeError("Overleaf session expired; run `ols login` again")
+        raise RuntimeError("Overleaf dashboard did not contain project data")
+
+    def __init__(
+        self,
+        cookie=None,
+        csrf=None,
+        base_url="https://www.overleaf.com",
+        verify=True,
+        timeout=DEFAULT_TIMEOUT,
+        session=None,
+    ):
         self._csrf = csrf
         self._verify = verify
+        self._timeout = timeout
+        self._session = session or requests.Session()
+        self._session.cookies.update(cookie or {})
+
         if not verify:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        base = base_url.rstrip("/")
-        self._base_url        = base
-        self._login_url       = f"{base}/login"
-        self._project_url     = f"{base}/project"
-        self._download_url    = f"{base}/project/{{}}/download/zip"
-        self._upload_url      = f"{base}/project/{{}}/upload"
-        self._folder_url      = f"{base}/project/{{}}/folder"
-        self._doc_url         = f"{base}/project/{{}}/doc"
-        self._delete_doc_url  = f"{base}/project/{{}}/doc/{{}}"
-        self._delete_file_url = f"{base}/project/{{}}/file/{{}}"
-        self._compile_url     = f"{base}/project/{{}}/compile?enable_pdf_caching=true"
 
-    def login(self, username, password):
-        """
-        WARNING - DEPRECATED - Not working as Overleaf introduced captchas
-        Login to the Overleaf Service with a username and a password
-        Params: username, password
-        Returns: Dict of cookie and CSRF
-        """
+        self._base_url = base_url.rstrip("/")
+        self._login_url = f"{self._base_url}/login"
+        self._project_url = f"{self._base_url}/project"
+        self._api_project_url = f"{self._base_url}/api/project"
+        self._download_url = f"{self._base_url}/project/{{}}/download/zip"
+        self._upload_url = f"{self._base_url}/project/{{}}/upload"
+        self._folder_url = f"{self._base_url}/project/{{}}/folder"
+        self._delete_doc_url = f"{self._base_url}/project/{{}}/doc/{{}}"
+        self._delete_file_url = f"{self._base_url}/project/{{}}/file/{{}}"
+        self._compile_url = (
+            f"{self._base_url}/project/{{}}/compile?enable_pdf_caching=true"
+        )
 
-        get_login = reqs.get(self._login_url, verify=self._verify)
-        self._csrf = BeautifulSoup(get_login.content, 'html.parser').find(
-            'input', {'name': '_csrf'}).get('value')
-        login_json = {
-            "_csrf": self._csrf,
-            "email": username,
-            "password": password
-        }
-        post_login = reqs.post(self._login_url, json=login_json,
-                               cookies=get_login.cookies, verify=self._verify)
+    @property
+    def cookie(self):
+        return requests.utils.dict_from_cookiejar(self._session.cookies)
 
-        # On a successful authentication the Overleaf API returns a new authenticated cookie.
-        # If the cookie is different than the cookie of the GET request the authentication was successful
-        if post_login.status_code == 200 and get_login.cookies["overleaf_session2"] != post_login.cookies[
-            "overleaf_session2"]:
-            self._cookie = post_login.cookies
+    def _request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", self._timeout)
+        kwargs.setdefault("verify", self._verify)
+        response = self._session.request(method, url, **kwargs)
 
-            # Enrich cookie with GCLB cookie from GET request above
-            self._cookie['GCLB'] = get_login.cookies['GCLB']
+        final_path = urlparse(response.url or url).path.rstrip("/")
+        if response.status_code in (401, 403) or final_path == "/login":
+            raise RuntimeError("Overleaf authentication failed; run `ols login` again")
+        return response
 
-            # CSRF changes after making the login request, new CSRF token will be on the projects page
-            projects_page = reqs.get(self._project_url, cookies=self._cookie, verify=self._verify)
-            self._csrf = BeautifulSoup(projects_page.content, 'html.parser').find('meta', {'name': 'ol-csrfToken'}) \
-                .get('content')
+    def _csrf_headers(self, **headers):
+        if self._csrf:
+            headers["X-CSRF-TOKEN"] = self._csrf
+        return headers
 
-            return {"cookie": self._cookie, "csrf": self._csrf}
+    def _projects_from_dashboard(self):
+        response = self._request("GET", self._project_url)
+        response.raise_for_status()
+        return self._extract_projects_from_page(response.content)
 
     def all_projects(self):
-        """
-        Get all of a user's active projects (= not archived and not trashed)
-        Returns: List of project objects
-        """
-        projects_page = reqs.get(self._project_url, cookies=self._cookie, verify=self._verify)
-        json_content = OverleafClient._extract_projects_from_page(projects_page.content)
-        return list(OverleafClient.filter_projects(json_content))
+        """Return all active, non-trashed projects visible to the user."""
+        response = self._request(
+            "POST",
+            self._api_project_url,
+            headers=self._csrf_headers(Accept="application/json"),
+            json={"sort": {"by": "lastUpdated", "order": "desc"}},
+        )
+
+        if response.ok:
+            try:
+                payload = response.json()
+                projects = payload.get("projects")
+                if isinstance(projects, list):
+                    return list(self.filter_projects(projects))
+            except (ValueError, AttributeError):
+                pass
+        elif response.status_code not in (404, 405):
+            response.raise_for_status()
+
+        projects = self._projects_from_dashboard()
+        return list(self.filter_projects(projects))
 
     def get_project(self, project_name):
-        """
-        Get a specific project by project_name
-        Params: project_name, the name of the project
-        Returns: project object
-        """
-
-        projects_page = reqs.get(self._project_url, cookies=self._cookie, verify=self._verify)
-        json_content = OverleafClient._extract_projects_from_page(projects_page.content)
-        return next(OverleafClient.filter_projects(json_content, {"name": project_name}), None)
+        """Return the active project whose name exactly matches project_name."""
+        return next(
+            self.filter_projects(self.all_projects(), {"name": project_name}),
+            None,
+        )
 
     def download_project(self, project_id):
-        """
-        Download project in zip format
-        Params: project_id, the id of the project
-        Returns: bytes string (zip file)
-        """
-        r = reqs.get(self._download_url.format(project_id),
-                     stream=True, cookies=self._cookie, verify=self._verify)
-        return r.content
+        """Download an Overleaf project as a zip archive."""
+        response = self._request("GET", self._download_url.format(project_id))
+        response.raise_for_status()
+        return response.content
 
     def create_folder(self, project_id, parent_folder_id, folder_name):
-        """
-        Create a new folder in a project
+        """Create and return a folder below parent_folder_id."""
+        response = self._request(
+            "POST",
+            self._folder_url.format(project_id),
+            headers=self._csrf_headers(),
+            json={"parent_folder_id": parent_folder_id, "name": folder_name},
+        )
+        response.raise_for_status()
+        folder = response.json()
+        if not isinstance(folder, dict) or not folder.get("_id"):
+            raise RuntimeError(
+                f"Overleaf returned invalid data for folder '{folder_name}'"
+            )
+        folder.setdefault("folders", [])
+        folder.setdefault("docs", [])
+        folder.setdefault("fileRefs", [])
+        return folder
 
-        Params:
-        project_id: the id of the project
-        parent_folder_id: the id of the parent folder, root is the project_id
-        folder_name: how the folder will be named
+    @staticmethod
+    def _project_from_socket_packet(packet):
+        if isinstance(packet, bytes):
+            packet = packet.decode("utf-8", errors="replace")
+        if not packet.startswith("5:"):
+            return None
 
-        Returns: folder id or None
-        """
+        payload = packet[2:].lstrip(":")
+        event = json.loads(payload)
+        if event.get("name") != "joinProjectResponse":
+            return None
 
-        params = {
-            "parent_folder_id": parent_folder_id,
-            "name": folder_name
-        }
-        headers = {
-            "X-Csrf-Token": self._csrf
-        }
-        r = reqs.post(self._folder_url.format(project_id),
-                      cookies=self._cookie, headers=headers, json=params, verify=self._verify)
+        args = event.get("args") or []
+        if not args or not isinstance(args[0], dict):
+            raise RuntimeError("Overleaf returned an invalid joinProjectResponse")
+        project = args[0].get("project", args[0])
+        if not isinstance(project, dict) or "rootFolder" not in project:
+            raise RuntimeError("Overleaf project response has no file tree")
+        return project
 
-        if r.ok:
-            return json.loads(r.content)
-        elif r.status_code == 400:
-            # Folder already exists
-            return
-        else:
-            raise reqs.HTTPError()
+    def _socket_handshake(self, project_id):
+        timestamp = int(time.time() * 1000)
+        response = self._request(
+            "GET",
+            f"{self._base_url}/socket.io/1/",
+            params={"projectId": project_id, "t": timestamp},
+        )
+        response.raise_for_status()
+        socket_id = response.text.split(":", 1)[0].strip()
+        if not socket_id or "<" in socket_id:
+            raise RuntimeError("Could not parse the Overleaf Socket.IO handshake")
+        return socket_id
+
+    def _project_infos_via_websocket(self, project_id, socket_id):
+        parsed = urlparse(self._base_url)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        ws_url = (
+            f"{ws_scheme}://{parsed.netloc}/socket.io/1/websocket/{socket_id}"
+            f"?projectId={project_id}"
+        )
+        cookie_header = "; ".join(
+            f"{cookie.name}={cookie.value}" for cookie in self._session.cookies
+        )
+        ssl_options = (
+            {}
+            if self._verify
+            else {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
+        )
+        connection = websocket.create_connection(
+            ws_url,
+            cookie=cookie_header,
+            sslopt=ssl_options,
+            timeout=self._timeout,
+        )
+        try:
+            deadline = time.monotonic() + self._timeout
+            while time.monotonic() < deadline:
+                packet = connection.recv()
+                if isinstance(packet, bytes):
+                    packet = packet.decode("utf-8", errors="replace")
+                if packet.startswith("7:"):
+                    raise RuntimeError("Overleaf rejected the project connection")
+                if packet.startswith("2::"):
+                    connection.send("2::")
+                    continue
+                project = self._project_from_socket_packet(packet)
+                if project is not None:
+                    return project
+        finally:
+            connection.close()
+        raise TimeoutError("Timed out while loading the Overleaf project tree")
+
+    def _project_infos_via_polling(self, project_id, socket_id):
+        poll_url = f"{self._base_url}/socket.io/1/xhr-polling/{socket_id}"
+        deadline = time.monotonic() + self._timeout
+
+        while time.monotonic() < deadline:
+            response = self._request(
+                "GET",
+                poll_url,
+                params={"projectId": project_id, "t": int(time.time() * 1000)},
+            )
+            response.raise_for_status()
+            packets = [
+                part for part in response.text.split("\ufffd") if not part.isdigit()
+            ]
+            for packet in packets:
+                if packet.startswith("2::"):
+                    heartbeat = self._request(
+                        "POST",
+                        poll_url,
+                        params={"projectId": project_id, "t": int(time.time() * 1000)},
+                        data="2::",
+                        headers={"Content-Type": "text/plain"},
+                    )
+                    heartbeat.raise_for_status()
+                    continue
+                project = self._project_from_socket_packet(packet)
+                if project is not None:
+                    return project
+        raise TimeoutError("Timed out while polling the Overleaf project tree")
 
     def get_project_infos(self, project_id):
-        """
-        Get detailed project info (file tree with entity IDs) via socket.io.
-
-        Params:
-        project_id: the id of the project
-
-        Returns: project details (includes rootFolder tree with entity IDs)
-        """
-        parsed = urlparse(self._base_url)
-        host = parsed.netloc
-        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
-
-        # Step 1: HTTP handshake to get a socket ID.  Using a Session ensures
-        # any load-balancer / sticky-session cookies set in the response
-        # (e.g. GCLB on overleaf.com) are automatically picked up.
-        session = reqs.Session()
-        session.cookies.update(self._cookie)
-        t = int(time.time() * 1000)
-        r = session.get(
-            f"{self._base_url}/socket.io/1/?projectId={project_id}&t={t}",
-            verify=self._verify,
-        )
-        r.raise_for_status()
-        socket_id = r.text.split(":")[0]
-
-        # Step 2: Upgrade to WebSocket, forwarding all accumulated cookies.
-        cookie_str = "; ".join(f"{c.name}={c.value}" for c in session.cookies)
-        ws_url = f"{ws_scheme}://{host}/socket.io/1/websocket/{socket_id}?projectId={project_id}"
-        sslopt = {} if self._verify else {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
-        ws = websocket.create_connection(ws_url, cookie=cookie_str, sslopt=sslopt)
+        """Load the project file tree, with polling as a WebSocket fallback."""
+        socket_id = self._socket_handshake(project_id)
         try:
-            while True:
-                line = ws.recv()
-                if line.startswith("7:"):
-                    raise RuntimeError(
-                        f"Socket.io auth error for project {project_id} — try logging in again"
-                    )
-                if line.startswith("5:"):
-                    break
-        finally:
-            ws.close()
+            return self._project_infos_via_websocket(project_id, socket_id)
+        except (OSError, TimeoutError, websocket.WebSocketException):
+            socket_id = self._socket_handshake(project_id)
+            return self._project_infos_via_polling(project_id, socket_id)
 
-        data = json.loads(line[len("5:"):].lstrip(":"))
-        if data.get("name") != "joinProjectResponse":
-            raise RuntimeError(f"Unexpected socket.io event {data.get('name')!r}")
-        return data["args"][0]["project"]
+    @staticmethod
+    def _normalize_project_path(file_name):
+        value = str(file_name).replace("\\", PATH_SEP)
+        path = PurePosixPath(value)
+        if (
+            path.is_absolute()
+            or not path.parts
+            or any(part in ("", ".", "..") for part in path.parts)
+        ):
+            raise ValueError(f"Unsafe project path: {file_name!r}")
+        return path.as_posix()
 
     def _resolve_folder(self, project_id, project_infos, file_name):
-        """Navigate (and create if needed) the folder path for file_name.
-        Returns (folder_id, base_name)."""
-        folder_id = project_infos['rootFolder'][0]['_id']
+        """Return the destination folder ID and basename, creating folders as needed."""
+        file_name = self._normalize_project_path(file_name)
+        root_folder = project_infos["rootFolder"][0]
+        folder_id = root_folder["_id"]
         parts = file_name.split(PATH_SEP)
-        if len(parts) == 1:
-            return folder_id, file_name
-        current_folders = project_infos['rootFolder'][0]['folders']
+        current_folders = root_folder.setdefault("folders", [])
+
         for folder_name in parts[:-1]:
             match = next(
-                (f for f in current_folders if f['name'].lower() == folder_name.lower()),
+                (
+                    folder
+                    for folder in current_folders
+                    if folder["name"].casefold() == folder_name.casefold()
+                ),
                 None,
             )
-            if match:
-                folder_id = match['_id']
-                current_folders = match['folders']
-            else:
-                new_folder = self.create_folder(project_id, folder_id, folder_name)
-                current_folders.append(new_folder)
-                folder_id = new_folder['_id']
-                current_folders = new_folder['folders']
+            if match is None:
+                match = self.create_folder(project_id, folder_id, folder_name)
+                current_folders.append(match)
+            folder_id = match["_id"]
+            current_folders = match.setdefault("folders", [])
+
         return folder_id, parts[-1]
 
     def upload_file(self, project_id, project_infos, file_name):
-        """
-        Upload a file to the project.
-
-        Params:
-        project_id: the id of the project
-        project_infos: project details from get_project_infos()
-        file_name: local path of the file to upload (may include path separators)
-
-        Returns: True on success
-        """
-        folder_id, base_name = self._resolve_folder(project_id, project_infos, file_name)
-
+        """Upload or replace one local file in an Overleaf project."""
+        file_name = self._normalize_project_path(file_name)
+        folder_id, base_name = self._resolve_folder(
+            project_id, project_infos, file_name
+        )
         mime_type = mimetypes.guess_type(base_name)[0] or "application/octet-stream"
-        headers = {"X-CSRF-TOKEN": self._csrf}
-        with open(file_name, 'rb') as f:
-            r = reqs.post(
+
+        with open(file_name, "rb") as file_handle:
+            response = self._request(
+                "POST",
                 self._upload_url.format(project_id),
-                cookies=self._cookie,
-                headers=headers,
+                headers=self._csrf_headers(),
                 params={"folder_id": folder_id},
-                data={"relativePath": "null", "name": base_name, "type": mime_type},
-                files={"qqfile": (base_name, f, mime_type)},
-                verify=self._verify,
+                data={"name": base_name},
+                files={"qqfile": (base_name, file_handle, mime_type)},
             )
-        r.raise_for_status()
-        if not r.json().get("success"):
-            raise reqs.HTTPError(f"Upload of '{file_name}' rejected by server")
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise RuntimeError(
+                "Overleaf upload returned a non-JSON response"
+            ) from error
+        if not payload.get("success"):
+            reason = payload.get("error", "server rejected the upload")
+            raise RuntimeError(f"Upload of '{file_name}' failed: {reason}")
         return True
 
+    @staticmethod
+    def _find_folder(project_infos, file_name):
+        file_name = OverleafClient._normalize_project_path(file_name)
+        parts = file_name.split(PATH_SEP)
+        folder = project_infos["rootFolder"][0]
+        for folder_name in parts[:-1]:
+            folder = next(
+                (
+                    candidate
+                    for candidate in folder.get("folders", [])
+                    if candidate["name"].casefold() == folder_name.casefold()
+                ),
+                None,
+            )
+            if folder is None:
+                raise RuntimeError(f"Folder not found while deleting '{file_name}'")
+        return folder, parts[-1]
+
     def delete_file(self, project_id, project_infos, file_name):
-        """
-        Deletes a project's file
-
-        Params:
-        project_id: the id of the project
-        file_name: how the file will be named
-
-        Returns: True on success
-        """
-
-        base_name = file_name.split(PATH_SEP)[-1]
-
-        # Navigate to the containing folder
-        if PATH_SEP in file_name:
-            folder = project_infos['rootFolder'][0]
-            for part in file_name.split(PATH_SEP)[:-1]:
-                folder = next(
-                    (f for f in folder['folders'] if f['name'].lower() == part.lower()),
-                    None,
-                )
-                if folder is None:
-                    raise RuntimeError(f"Folder not found in project tree while deleting '{file_name}'")
-        else:
-            folder = project_infos['rootFolder'][0]
-
-        # Look in docs (text) first, then binary file refs.
-        # Older ShareLaTeX versions use 'fileRefs' instead of 'files'.
-        entry = next((v for v in folder.get('docs', []) if v['name'] == base_name), None)
+        """Delete a text document or binary file from an Overleaf project."""
+        folder, base_name = self._find_folder(project_infos, file_name)
+        entry = next(
+            (item for item in folder.get("docs", []) if item["name"] == base_name),
+            None,
+        )
         if entry is not None:
-            delete_url = self._delete_doc_url.format(project_id, entry['_id'])
+            delete_url = self._delete_doc_url.format(project_id, entry["_id"])
         else:
-            binary = folder.get('fileRefs', folder.get('files', []))
-            entry = next((v for v in binary if v['name'] == base_name), None)
+            binary_files = folder.get("fileRefs", folder.get("files", []))
+            entry = next(
+                (item for item in binary_files if item["name"] == base_name),
+                None,
+            )
             if entry is None:
                 raise RuntimeError(
-                    f"'{file_name}' not found in project tree "
-                    f"(docs={[d['name'] for d in folder.get('docs', [])]} "
-                    f"files={[f['name'] for f in folder.get('files', folder.get('fileRefs', []))]})"
+                    f"'{file_name}' was not found in the Overleaf file tree"
                 )
-            delete_url = self._delete_file_url.format(project_id, entry['_id'])
+            delete_url = self._delete_file_url.format(project_id, entry["_id"])
 
-        headers = {"X-Csrf-Token": self._csrf}
-        r = reqs.delete(delete_url, cookies=self._cookie, headers=headers,
-                        allow_redirects=False, verify=self._verify)
-        if r.is_redirect:
-            raise reqs.HTTPError(
-                f"Delete of '{file_name}' was redirected to {r.headers.get('Location')!r} "
-                f"— session or CSRF token may be invalid; try logging in again"
+        response = self._request(
+            "DELETE",
+            delete_url,
+            headers=self._csrf_headers(),
+            allow_redirects=False,
+        )
+        if response.is_redirect:
+            raise RuntimeError(
+                "Overleaf redirected the delete request; run `ols login` again"
             )
-        r.raise_for_status()
+        response.raise_for_status()
         return True
 
     def download_pdf(self, project_id):
-        """
-        Compiles and returns a project's PDF
+        """Compile a project and return the first generated PDF."""
+        response = self._request(
+            "POST",
+            self._compile_url.format(project_id),
+            headers=self._csrf_headers(),
+            json={
+                "check": "silent",
+                "draft": False,
+                "incrementalCompilesEnabled": True,
+                "rootDoc_id": "",
+                "stopOnFirstError": False,
+            },
+        )
+        response.raise_for_status()
+        compile_result = response.json()
+        if compile_result.get("status") != "success":
+            raise RuntimeError(
+                f"Overleaf compile failed: {compile_result.get('status')}"
+            )
 
-        Params:
-        project_id: the id of the project
+        pdf_file = next(
+            (
+                item
+                for item in compile_result.get("outputFiles", [])
+                if item.get("type") == "pdf"
+            ),
+            None,
+        )
+        if pdf_file is None:
+            raise RuntimeError("Overleaf compile produced no PDF")
 
-        Returns: PDF file name and content on success
-        """
-        headers = {
-            "X-Csrf-Token": self._csrf
-        }
-
-        body = {
-            "check": "silent",
-            "draft": False,
-            "incrementalCompilesEnabled": True,
-            "rootDoc_id": "",
-            "stopOnFirstError": False
-        }
-
-        r = reqs.post(self._compile_url.format(project_id), cookies=self._cookie, headers=headers, json=body, verify=self._verify)
-
-        if not r.ok:
-            raise reqs.HTTPError()
-
-        compile_result = json.loads(r.content)
-
-        if compile_result["status"] != "success":
-            raise reqs.HTTPError()
-
-        pdf_file = next(v for v in compile_result['outputFiles'] if v['type'] == 'pdf')
-
-        download_req = reqs.get(self._base_url + pdf_file['url'], cookies=self._cookie, headers=headers, verify=self._verify)
-
-        if download_req.ok:
-            return pdf_file['path'], download_req.content
-
-        return None
+        download = self._request(
+            "GET",
+            self._base_url + pdf_file["url"],
+            headers=self._csrf_headers(),
+        )
+        download.raise_for_status()
+        return pdf_file["path"], download.content
