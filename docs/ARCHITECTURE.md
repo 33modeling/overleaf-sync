@@ -587,3 +587,46 @@ fnmatch('out/a/b.txt',    'out/*')  -> True   (깊이와 무관하게 매칭)
 | 다른 브라우저 지원 | `olbrowserlogin.find_browser`의 후보 목록 |
 | 타임아웃 조정 | `olclient.DEFAULT_TIMEOUT`(30초), `olbrowserlogin.login`의 `timeout`(600초) |
 | 결과를 프로그램적으로 활용 | `sync_func`의 반환 딕셔너리 |
+
+## 구현 구조와 검증 경로
+
+Overleaf Two-Way Synchronization
+
+
+### 실행과 구성
+
+`pyproject.toml`, `olsync/__init__.py`, `olsync/olbrowserlogin.py`, `olsync/olclient.py`, `olsync/olsync.py`
+
+### 코드에서 찾을 수 있는 동작
+
+| 구현 위치 | 함수 또는 타입 |
+|---|---|
+| `olsync/olbrowserlogin.py` | `find_browser`, `reserve_local_port`, `is_project_url`, `domain_matches`, `cdp_call` |
+| `olsync/olclient.py` | `OverleafClient`, `filter_projects`, `_extract_projects_from_page`, `__init__`, `cookie` |
+| `olsync/olsync.py` | `main`, `upload`, `delete_remote`, `login`, `list_projects` |
+
+### 소스 배치
+
+추적 파일이 있는 주요 경로는 `olsync/`, `docs/`입니다.
+
+### 변경 검증
+
+관련 검사는 `tests/test_olbrowserlogin.py`, `tests/test_olclient.py`, `tests/test_olsync.py`에서 확인할 수 있습니다.
+
+### 적용 문서
+
+- `docs/ARCHITECTURE.md` (589행)
+
+### 구성요소 간 처리 흐름
+
+- `olsync/olbrowserlogin.py:111` · `collect_session` → {`read_debug_json`, `cdp_call`, `domain_matches`, `is_project_url`}
+- `olsync/olsync.py:88` · `main` → {`load_auth_store`, `make_client`, `execute_action`, `get_project_id`}
+
+### 테스트로 고정한 동작
+
+- test_accepts_dashboard_and_editor_urls (`tests/test_olbrowserlogin.py`)
+- test_cookie_domain_must_belong_to_overleaf_host (`tests/test_olbrowserlogin.py`)
+- test_extracts_current_prefetched_projects_blob (`tests/test_olclient.py`)
+- test_extracts_legacy_project_array (`tests/test_olclient.py`)
+
+검토 기준 커밋은 `53120a4d3dd9ad5570dc5a0a84fdc80fe6fd83d1`입니다.
