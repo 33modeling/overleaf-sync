@@ -46,3 +46,11 @@ This tool provides an easy way to synchronize Overleaf projects from and to your
 - 검사 후보 · `tests/test_olbrowserlogin.py` — `test_accepts_dashboard_and_editor_urls`, `test_browser_exit_error_includes_stderr`.
 - 작업 전후 `git status --short`로 기존 변경을 구분한다. `git diff --cached --check`와 `git diff --cached --stat`으로 커밋 범위를 확인한다. 실행한 검사와 미실행 사유를 구분하고 인증값과 개인 자료는 제외한다.
 <!-- repo-navigation:end -->
+
+<!-- guide-maintenance:begin -->
+## 작업 지침을 갱신할 때
+
+- 동기화 방향을 바꾸면 임시 사본으로 양쪽 변경과 충돌을 검사한다. 사용자가 편집한 원문이 보존돼야 한다. (`olsync/olsync.py`, `USAGE_KO.md`)
+- 원본이나 생성 경로가 바뀌면 이 문서의 해당 경로와 검증 방법을 갱신한다. 실행 명령은 작업 위치와 통과 기준을 함께 적고 배포 단계가 있으면 반영 대상까지 확인한다.
+- 새 저장소를 만들면 그 코드와 설정을 조사해 첫 커밋에 루트 `AGENTS.md`를 포함한다. 목적, 편집 원본과 생성물, 검증한 명령과 통과 기준, 해당하는 배포 절차를 적고 첫 푸시 후 원격 파일을 확인한다.
+<!-- guide-maintenance:end -->
